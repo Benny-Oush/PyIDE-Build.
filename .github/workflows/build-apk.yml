@@ -26,7 +26,7 @@ jobs:
           test -f extracted/PyIDE/build.gradle.kts
           test -f extracted/PyIDE/app/build.gradle.kts
 
-      - name: Configure Chaquopy Gradle plugin
+      - name: Apply build compatibility fixes
         working-directory: extracted/PyIDE
         shell: bash
         run: |
@@ -37,11 +37,11 @@ jobs:
           ROOT = Path("build.gradle.kts")
           APP = Path("app/build.gradle.kts")
           SETTINGS = Path("settings.gradle.kts")
+          COMPLETION = Path("app/src/main/java/com/pyide/CompletionPopup.kt")
           CHAQUOPY_VERSION = "16.1.0"
 
           def insert_plugin(path: Path, statement: str) -> None:
               source = path.read_text(encoding="utf-8")
-
               if statement in source:
                   print(f"Already present in {path}: {statement}")
                   return
@@ -53,7 +53,6 @@ jobs:
               opening = source.find("{", match.start())
               depth = 0
               closing = None
-
               for index in range(opening, len(source)):
                   if source[index] == "{":
                       depth += 1
@@ -66,24 +65,18 @@ jobs:
               if closing is None:
                   raise SystemExit(f"Unclosed plugins block in {path}")
 
-              updated = (
-                  source[:closing]
-                  + f'    {statement}\n'
-                  + source[closing:]
-              )
+              updated = source[:closing] + f"    {statement}\n" + source[closing:]
               path.write_text(updated, encoding="utf-8")
               print(f"Added to {path}: {statement}")
 
-          # Declare Chaquopy once at the project level.
+          # Declare Chaquopy at the project level and apply it to :app.
           insert_plugin(
               ROOT,
               f'id("com.chaquo.python") version "{CHAQUOPY_VERSION}" apply false'
           )
-
-          # Apply Chaquopy to the Android app module.
           insert_plugin(APP, 'id("com.chaquo.python")')
 
-          # Chaquopy 16+ uses "chaquopy { }" in Kotlin DSL, not "python { }".
+          # Chaquopy 16+ uses the "chaquopy" Kotlin DSL block.
           app_text = APP.read_text(encoding="utf-8")
           migrated_text, replacements = re.subn(
               r"(?m)^([ \t]*)python[ \t]*\{",
@@ -91,66 +84,62 @@ jobs:
               app_text,
               count=1
           )
-
-          if replacements == 1:
+          if replacements:
               APP.write_text(migrated_text, encoding="utf-8")
-              print("Migrated legacy python { } block to chaquopy { }")
+              print("Migrated python { } to chaquopy { }")
           elif re.search(r"(?m)^[ \t]*chaquopy[ \t]*\{", app_text):
-              print("Chaquopy Kotlin DSL block is already configured")
+              print("Chaquopy DSL is already migrated")
           else:
-              raise SystemExit(
-                  "Could not find python { } or chaquopy { } in app/build.gradle.kts"
-              )
+              raise SystemExit("Could not find python { } or chaquopy { } in app/build.gradle.kts")
 
-          if re.search(r"(?m)^[ \t]*python[ \t]*\{", APP.read_text(encoding="utf-8")):
-              raise SystemExit("Legacy python { } block remains after migration")
-
-          # Ensure Gradle can resolve the Chaquopy plugin from Maven Central.
+          # Ensure Maven Central is available for plugin resolution.
           settings = SETTINGS.read_text(encoding="utf-8")
-          pm_match = re.search(
-              r"(?s)pluginManagement\s*\{(.*?)\n\}",
-              settings
-          )
-
+          pm_match = re.search(r"(?s)pluginManagement\s*\{(.*?)\n\}", settings)
           if not pm_match:
-              raise SystemExit(
-                  "No pluginManagement block found in settings.gradle.kts"
-              )
+              raise SystemExit("No pluginManagement block found in settings.gradle.kts")
 
           pm_body = pm_match.group(1)
-          repositories_match = re.search(
-              r"(?s)repositories\s*\{(.*?)\}",
-              pm_body
-          )
+          repos_match = re.search(r"(?s)repositories\s*\{(.*?)\}", pm_body)
+          if not repos_match:
+              raise SystemExit("No pluginManagement.repositories block found")
 
-          if not repositories_match:
-              raise SystemExit(
-                  "No pluginManagement.repositories block found in settings.gradle.kts"
-              )
-
-          repositories_body = repositories_match.group(1)
-          if "mavenCentral()" not in repositories_body:
-              updated_repositories = (
-                  "repositories {"
-                  + repositories_body
-                  + "\n            mavenCentral()\n        }"
-              )
-              pm_body = (
-                  pm_body[:repositories_match.start()]
-                  + updated_repositories
-                  + pm_body[repositories_match.end():]
-              )
-              settings = (
-                  settings[:pm_match.start(1)]
-                  + pm_body
-                  + settings[pm_match.end(1):]
-              )
+          if "mavenCentral()" not in repos_match.group(1):
+              new_repos = "repositories {" + repos_match.group(1) + "\n            mavenCentral()\n        }"
+              pm_body = pm_body[:repos_match.start()] + new_repos + pm_body[repos_match.end():]
+              settings = settings[:pm_match.start(1)] + pm_body + settings[pm_match.end(1):]
               SETTINGS.write_text(settings, encoding="utf-8")
               print("Added mavenCentral() to pluginManagement.repositories")
-          else:
-              print("Maven Central is already configured for plugin resolution")
 
-          print("Chaquopy configuration completed.")
+          # Fix the Android widget LayoutParams reference reported by Kotlin.
+          if not COMPLETION.is_file():
+              raise SystemExit(f"Expected source file not found: {COMPLETION}")
+
+          completion_text = COMPLETION.read_text(encoding="utf-8")
+          old_reference = "ListView.LayoutParams("
+          new_reference = "AbsListView.LayoutParams("
+
+          if old_reference in completion_text:
+              completion_text = completion_text.replace(old_reference, new_reference, 1)
+              if "import android.widget.AbsListView" not in completion_text:
+                  anchor = "import android.widget.BaseAdapter"
+                  if anchor not in completion_text:
+                      raise SystemExit("Could not find import section in CompletionPopup.kt")
+                  completion_text = completion_text.replace(
+                      anchor,
+                      anchor + "\nimport android.widget.AbsListView",
+                      1
+                  )
+              COMPLETION.write_text(completion_text, encoding="utf-8")
+              print("Fixed CompletionPopup.kt: ListView.LayoutParams -> AbsListView.LayoutParams")
+          elif new_reference in completion_text:
+              print("CompletionPopup.kt LayoutParams reference is already fixed")
+          else:
+              raise SystemExit("Could not find the expected LayoutParams expression in CompletionPopup.kt")
+
+          if old_reference in COMPLETION.read_text(encoding="utf-8"):
+              raise SystemExit("Legacy ListView.LayoutParams reference remains")
+
+          print("All automatic source compatibility fixes completed.")
           PY
 
       - name: Set up Java 17
