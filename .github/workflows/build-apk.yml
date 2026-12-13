@@ -74,16 +74,38 @@ jobs:
               path.write_text(updated, encoding="utf-8")
               print(f"Added to {path}: {statement}")
 
-          # Declare the plugin version at the project level, but do not apply it there.
+          # Declare Chaquopy once at the project level.
           insert_plugin(
               ROOT,
               f'id("com.chaquo.python") version "{CHAQUOPY_VERSION}" apply false'
           )
 
-          # Apply Chaquopy to the Android app module where the python {{}} DSL is used.
+          # Apply Chaquopy to the Android app module.
           insert_plugin(APP, 'id("com.chaquo.python")')
 
-          # Ensure Gradle can resolve the Chaquopy plugin marker from Maven Central.
+          # Chaquopy 16+ uses "chaquopy { }" in Kotlin DSL, not "python { }".
+          app_text = APP.read_text(encoding="utf-8")
+          migrated_text, replacements = re.subn(
+              r"(?m)^([ \t]*)python[ \t]*\{",
+              r"\1chaquopy {",
+              app_text,
+              count=1
+          )
+
+          if replacements == 1:
+              APP.write_text(migrated_text, encoding="utf-8")
+              print("Migrated legacy python { } block to chaquopy { }")
+          elif re.search(r"(?m)^[ \t]*chaquopy[ \t]*\{", app_text):
+              print("Chaquopy Kotlin DSL block is already configured")
+          else:
+              raise SystemExit(
+                  "Could not find python { } or chaquopy { } in app/build.gradle.kts"
+              )
+
+          if re.search(r"(?m)^[ \t]*python[ \t]*\{", APP.read_text(encoding="utf-8")):
+              raise SystemExit("Legacy python { } block remains after migration")
+
+          # Ensure Gradle can resolve the Chaquopy plugin from Maven Central.
           settings = SETTINGS.read_text(encoding="utf-8")
           pm_match = re.search(
               r"(?s)pluginManagement\s*\{(.*?)\n\}",
@@ -92,16 +114,18 @@ jobs:
 
           if not pm_match:
               raise SystemExit(
-                  "No pluginManagement block found in settings.gradle.kts; "
-                  "cannot safely configure plugin repositories automatically."
+                  "No pluginManagement block found in settings.gradle.kts"
               )
 
           pm_body = pm_match.group(1)
-          repositories_match = re.search(r"(?s)repositories\s*\{(.*?)\}", pm_body)
+          repositories_match = re.search(
+              r"(?s)repositories\s*\{(.*?)\}",
+              pm_body
+          )
 
           if not repositories_match:
               raise SystemExit(
-                  "No pluginManagement.repositories block found in settings.gradle.kts."
+                  "No pluginManagement.repositories block found in settings.gradle.kts"
               )
 
           repositories_body = repositories_match.group(1)
@@ -126,11 +150,11 @@ jobs:
           else:
               print("Maven Central is already configured for plugin resolution")
 
-          print("Chaquopy Gradle plugin configuration completed.")
+          print("Chaquopy configuration completed.")
           PY
 
       - name: Set up Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
