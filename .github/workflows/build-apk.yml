@@ -1,0 +1,176 @@
+name: Build PyIDE APK
+
+on:
+  push:
+    paths:
+      - "PyIDE-source-v2_final.zip"
+      - ".github/workflows/build-apk.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Extract project archive
+        run: |
+          mkdir -p extracted
+          unzip -q PyIDE-source-v2_final.zip -d extracted
+          test -f extracted/PyIDE/settings.gradle.kts
+          test -f extracted/PyIDE/build.gradle.kts
+          test -f extracted/PyIDE/app/build.gradle.kts
+
+      - name: Apply build compatibility fixes
+        working-directory: extracted/PyIDE
+        shell: bash
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+          import re
+
+          ROOT = Path("build.gradle.kts")
+          APP = Path("app/build.gradle.kts")
+          SETTINGS = Path("settings.gradle.kts")
+          COMPLETION = Path("app/src/main/java/com/pyide/CompletionPopup.kt")
+          CHAQUOPY_VERSION = "16.1.0"
+
+          def insert_plugin(path: Path, statement: str) -> None:
+              source = path.read_text(encoding="utf-8")
+              if statement in source:
+                  print(f"Already present in {path}: {statement}")
+                  return
+
+              match = re.search(r"(?m)^plugins\s*\{", source)
+              if not match:
+                  raise SystemExit(f"Could not find a top-level plugins block in {path}")
+
+              opening = source.find("{", match.start())
+              depth = 0
+              closing = None
+              for index in range(opening, len(source)):
+                  if source[index] == "{":
+                      depth += 1
+                  elif source[index] == "}":
+                      depth -= 1
+                      if depth == 0:
+                          closing = index
+                          break
+
+              if closing is None:
+                  raise SystemExit(f"Unclosed plugins block in {path}")
+
+              updated = source[:closing] + f"    {statement}\n" + source[closing:]
+              path.write_text(updated, encoding="utf-8")
+              print(f"Added to {path}: {statement}")
+
+          # Declare Chaquopy at the project level and apply it to :app.
+          insert_plugin(
+              ROOT,
+              f'id("com.chaquo.python") version "{CHAQUOPY_VERSION}" apply false'
+          )
+          insert_plugin(APP, 'id("com.chaquo.python")')
+
+          # Chaquopy 16+ uses the "chaquopy" Kotlin DSL block.
+          app_text = APP.read_text(encoding="utf-8")
+          migrated_text, replacements = re.subn(
+              r"(?m)^([ \t]*)python[ \t]*\{",
+              r"\1chaquopy {",
+              app_text,
+              count=1
+          )
+          if replacements:
+              APP.write_text(migrated_text, encoding="utf-8")
+              print("Migrated python { } to chaquopy { }")
+          elif re.search(r"(?m)^[ \t]*chaquopy[ \t]*\{", app_text):
+              print("Chaquopy DSL is already migrated")
+          else:
+              raise SystemExit("Could not find python { } or chaquopy { } in app/build.gradle.kts")
+
+          # Ensure Maven Central is available for plugin resolution.
+          settings = SETTINGS.read_text(encoding="utf-8")
+          pm_match = re.search(r"(?s)pluginManagement\s*\{(.*?)\n\}", settings)
+          if not pm_match:
+              raise SystemExit("No pluginManagement block found in settings.gradle.kts")
+
+          pm_body = pm_match.group(1)
+          repos_match = re.search(r"(?s)repositories\s*\{(.*?)\}", pm_body)
+          if not repos_match:
+              raise SystemExit("No pluginManagement.repositories block found")
+
+          if "mavenCentral()" not in repos_match.group(1):
+              new_repos = "repositories {" + repos_match.group(1) + "\n            mavenCentral()\n        }"
+              pm_body = pm_body[:repos_match.start()] + new_repos + pm_body[repos_match.end():]
+              settings = settings[:pm_match.start(1)] + pm_body + settings[pm_match.end(1):]
+              SETTINGS.write_text(settings, encoding="utf-8")
+              print("Added mavenCentral() to pluginManagement.repositories")
+
+          # Fix the Android widget LayoutParams reference reported by Kotlin.
+          if not COMPLETION.is_file():
+              raise SystemExit(f"Expected source file not found: {COMPLETION}")
+
+          completion_text = COMPLETION.read_text(encoding="utf-8")
+          old_reference = "ListView.LayoutParams("
+          new_reference = "AbsListView.LayoutParams("
+
+          if old_reference in completion_text:
+              completion_text = completion_text.replace(old_reference, new_reference, 1)
+              if "import android.widget.AbsListView" not in completion_text:
+                  anchor = "import android.widget.BaseAdapter"
+                  if anchor not in completion_text:
+                      raise SystemExit("Could not find import section in CompletionPopup.kt")
+                  completion_text = completion_text.replace(
+                      anchor,
+                      anchor + "\nimport android.widget.AbsListView",
+                      1
+                  )
+              COMPLETION.write_text(completion_text, encoding="utf-8")
+              print("Fixed CompletionPopup.kt: ListView.LayoutParams -> AbsListView.LayoutParams")
+          elif new_reference in completion_text:
+              print("CompletionPopup.kt LayoutParams reference is already fixed")
+          else:
+              raise SystemExit("Could not find the expected LayoutParams expression in CompletionPopup.kt")
+
+          # Match the legacy class name only when it is NOT preceded by "Abs".
+          # "AbsListView.LayoutParams" contains the substring "ListView.LayoutParams".
+          remaining_text = COMPLETION.read_text(encoding="utf-8")
+          if re.search(r"(?<!Abs)ListView\.LayoutParams\s*\(", remaining_text):
+              raise SystemExit("Legacy ListView.LayoutParams reference remains")
+
+          if "AbsListView.LayoutParams(" not in remaining_text:
+              raise SystemExit("Expected AbsListView.LayoutParams replacement was not found")
+
+          print("All automatic source compatibility fixes completed.")
+          PY
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build debug APK
+        working-directory: extracted/PyIDE
+        run: gradle --no-daemon assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: PyIDE-debug-apk
+          path: extracted/PyIDE/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 30
+          
