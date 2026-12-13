@@ -139,7 +139,7 @@ jobs:
           # Match the legacy class name only when it is NOT preceded by "Abs".
           # "AbsListView.LayoutParams" contains the substring "ListView.LayoutParams".
           remaining_text = COMPLETION.read_text(encoding="utf-8")
-          if re.search(r"(?<!Abs)ListView\\.LayoutParams\\s*\\(", remaining_text):
+          if re.search(r"(?<!Abs)ListView\.LayoutParams\s*\(", remaining_text):
               raise SystemExit("Legacy ListView.LayoutParams reference remains")
 
           if "AbsListView.LayoutParams(" not in remaining_text:
