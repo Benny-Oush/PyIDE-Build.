@@ -136,8 +136,14 @@ jobs:
           else:
               raise SystemExit("Could not find the expected LayoutParams expression in CompletionPopup.kt")
 
-          if old_reference in COMPLETION.read_text(encoding="utf-8"):
+          # Match the legacy class name only when it is NOT preceded by "Abs".
+          # "AbsListView.LayoutParams" contains the substring "ListView.LayoutParams".
+          remaining_text = COMPLETION.read_text(encoding="utf-8")
+          if re.search(r"(?<!Abs)ListView\\.LayoutParams\\s*\\(", remaining_text):
               raise SystemExit("Legacy ListView.LayoutParams reference remains")
+
+          if "AbsListView.LayoutParams(" not in remaining_text:
+              raise SystemExit("Expected AbsListView.LayoutParams replacement was not found")
 
           print("All automatic source compatibility fixes completed.")
           PY
