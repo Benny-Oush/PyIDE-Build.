@@ -18,14 +18,116 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Install unzip
-        run: sudo apt-get update && sudo apt-get install -y unzip
-
       - name: Extract project archive
         run: |
           mkdir -p extracted
           unzip -q PyIDE-source-v2_final.zip -d extracted
           test -f extracted/PyIDE/settings.gradle.kts
+          test -f extracted/PyIDE/build.gradle.kts
+          test -f extracted/PyIDE/app/build.gradle.kts
+
+      - name: Configure Chaquopy Gradle plugin
+        working-directory: extracted/PyIDE
+        shell: bash
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+          import re
+
+          ROOT = Path("build.gradle.kts")
+          APP = Path("app/build.gradle.kts")
+          SETTINGS = Path("settings.gradle.kts")
+          CHAQUOPY_VERSION = "16.1.0"
+
+          def insert_plugin(path: Path, statement: str) -> None:
+              source = path.read_text(encoding="utf-8")
+
+              if statement in source:
+                  print(f"Already present in {path}: {statement}")
+                  return
+
+              match = re.search(r"(?m)^plugins\s*\{", source)
+              if not match:
+                  raise SystemExit(f"Could not find a top-level plugins block in {path}")
+
+              opening = source.find("{", match.start())
+              depth = 0
+              closing = None
+
+              for index in range(opening, len(source)):
+                  if source[index] == "{":
+                      depth += 1
+                  elif source[index] == "}":
+                      depth -= 1
+                      if depth == 0:
+                          closing = index
+                          break
+
+              if closing is None:
+                  raise SystemExit(f"Unclosed plugins block in {path}")
+
+              updated = (
+                  source[:closing]
+                  + f'    {statement}\n'
+                  + source[closing:]
+              )
+              path.write_text(updated, encoding="utf-8")
+              print(f"Added to {path}: {statement}")
+
+          # Declare the plugin version at the project level, but do not apply it there.
+          insert_plugin(
+              ROOT,
+              f'id("com.chaquo.python") version "{CHAQUOPY_VERSION}" apply false'
+          )
+
+          # Apply Chaquopy to the Android app module where the python {{}} DSL is used.
+          insert_plugin(APP, 'id("com.chaquo.python")')
+
+          # Ensure Gradle can resolve the Chaquopy plugin marker from Maven Central.
+          settings = SETTINGS.read_text(encoding="utf-8")
+          pm_match = re.search(
+              r"(?s)pluginManagement\s*\{(.*?)\n\}",
+              settings
+          )
+
+          if not pm_match:
+              raise SystemExit(
+                  "No pluginManagement block found in settings.gradle.kts; "
+                  "cannot safely configure plugin repositories automatically."
+              )
+
+          pm_body = pm_match.group(1)
+          repositories_match = re.search(r"(?s)repositories\s*\{(.*?)\}", pm_body)
+
+          if not repositories_match:
+              raise SystemExit(
+                  "No pluginManagement.repositories block found in settings.gradle.kts."
+              )
+
+          repositories_body = repositories_match.group(1)
+          if "mavenCentral()" not in repositories_body:
+              updated_repositories = (
+                  "repositories {"
+                  + repositories_body
+                  + "\n            mavenCentral()\n        }"
+              )
+              pm_body = (
+                  pm_body[:repositories_match.start()]
+                  + updated_repositories
+                  + pm_body[repositories_match.end():]
+              )
+              settings = (
+                  settings[:pm_match.start(1)]
+                  + pm_body
+                  + settings[pm_match.end(1):]
+              )
+              SETTINGS.write_text(settings, encoding="utf-8")
+              print("Added mavenCentral() to pluginManagement.repositories")
+          else:
+              print("Maven Central is already configured for plugin resolution")
+
+          print("Chaquopy Gradle plugin configuration completed.")
+          PY
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -52,3 +154,4 @@ jobs:
           path: extracted/PyIDE/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 30
+          
